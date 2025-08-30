@@ -1,0 +1,536 @@
+# CI/CD Pipeline for FinTracker Application
+# This workflow handles testing, building, security scanning, and deployment
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, staging]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  # Container Registry
+  DOCKER_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-west-2.amazonaws.com
+  
+  # Application Configuration
+  APP_NAME: fintracker
+  NODE_VERSION: '18'
+  PYTHON_VERSION: '3.11'
+  
+  # AWS Configuration
+  AWS_REGION: us-west-2
+  EKS_CLUSTER_NAME: fintracker-prod-cluster
+
+jobs:
+  # Code Quality and Testing
+  code-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Full history for SonarQube
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run Type Check
+        run: npm run type-check
+
+      - name: Run Tests with Coverage
+        run: npm run test:coverage
+
+      - name: SonarQube Scan
+        uses: sonarqube-quality-gate-action@master
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Upload Coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  # Security Scanning
+  security-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Run Dependency Vulnerability Scan
+        run: npm audit --audit-level high
+
+      - name: Run Snyk Security Scan
+        uses: snyk/actions/node@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+      - name: Run CodeQL Analysis
+        uses: github/codeql-action/init@v2
+        with:
+          languages: javascript, typescript
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v2
+
+  # Build and Test Services
+  build-frontend:
+    runs-on: ubuntu-latest
+    needs: [code-quality, security-scan]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Build Application
+        run: npm run build
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build
+          path: dist/
+          retention-days: 7
+
+  build-api-gateway:
+    runs-on: ubuntu-latest
+    needs: [code-quality, security-scan]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Dependencies
+        working-directory: ./services/api-gateway
+        run: npm ci
+
+      - name: Run Tests
+        working-directory: ./services/api-gateway
+        run: npm test
+
+      - name: Build Docker Image
+        run: |
+          docker build -t ${{ env.APP_NAME }}-api-gateway:${{ github.sha }} \
+            ./services/api-gateway
+
+      - name: Save Docker Image
+        run: |
+          docker save ${{ env.APP_NAME }}-api-gateway:${{ github.sha }} \
+            -o api-gateway-image.tar
+
+      - name: Upload Docker Image Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-gateway-image
+          path: api-gateway-image.tar
+          retention-days: 7
+
+  build-user-service:
+    runs-on: ubuntu-latest
+    needs: [code-quality, security-scan]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Dependencies
+        working-directory: ./services/user-service
+        run: npm ci
+
+      - name: Run Tests
+        working-directory: ./services/user-service
+        run: npm test
+
+      - name: Build Docker Image
+        run: |
+          docker build -t ${{ env.APP_NAME }}-user-service:${{ github.sha }} \
+            ./services/user-service
+
+      - name: Save Docker Image
+        run: |
+          docker save ${{ env.APP_NAME }}-user-service:${{ github.sha }} \
+            -o user-service-image.tar
+
+      - name: Upload Docker Image Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: user-service-image
+          path: user-service-image.tar
+          retention-days: 7
+
+  build-transaction-service:
+    runs-on: ubuntu-latest
+    needs: [code-quality, security-scan]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Dependencies
+        working-directory: ./services/transaction-service
+        run: npm ci
+
+      - name: Run Tests
+        working-directory: ./services/transaction-service
+        run: npm test
+
+      - name: Build Docker Image
+        run: |
+          docker build -t ${{ env.APP_NAME }}-transaction-service:${{ github.sha }} \
+            ./services/transaction-service
+
+      - name: Save Docker Image
+        run: |
+          docker save ${{ env.APP_NAME }}-transaction-service:${{ github.sha }} \
+            -o transaction-service-image.tar
+
+      - name: Upload Docker Image Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: transaction-service-image
+          path: transaction-service-image.tar
+          retention-days: 7
+
+  build-ai-analytics:
+    runs-on: ubuntu-latest
+    needs: [security-scan]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Dependencies
+        working-directory: ./services/ai-analytics
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-cov
+
+      - name: Run Python Tests
+        working-directory: ./services/ai-analytics
+        run: pytest --cov=app tests/
+
+      - name: Build Docker Image
+        run: |
+          docker build -t ${{ env.APP_NAME }}-ai-analytics:${{ github.sha }} \
+            ./services/ai-analytics
+
+      - name: Save Docker Image
+        run: |
+          docker save ${{ env.APP_NAME }}-ai-analytics:${{ github.sha }} \
+            -o ai-analytics-image.tar
+
+      - name: Upload Docker Image Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-analytics-image
+          path: ai-analytics-image.tar
+          retention-days: 7
+
+  # Container Security Scanning
+  container-security:
+    runs-on: ubuntu-latest
+    needs: [build-api-gateway, build-user-service, build-transaction-service, build-ai-analytics]
+    strategy:
+      matrix:
+        service: [api-gateway, user-service, transaction-service, ai-analytics]
+    steps:
+      - name: Download Docker Image
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.service }}-image
+
+      - name: Load Docker Image
+        run: docker load -i ${{ matrix.service }}-image.tar
+
+      - name: Run Trivy Security Scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: '${{ env.APP_NAME }}-${{ matrix.service }}:${{ github.sha }}'
+          format: 'sarif'
+          output: 'trivy-results-${{ matrix.service }}.sarif'
+
+      - name: Upload Trivy Scan Results
+        uses: github/codeql-action/upload-sarif@v2
+        with:
+          sarif_file: 'trivy-results-${{ matrix.service }}.sarif'
+
+  # Integration Tests
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: [build-api-gateway, build-user-service, build-transaction-service, build-ai-analytics]
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_DB: fintracker_test
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Download All Docker Images
+        uses: actions/download-artifact@v4
+
+      - name: Load Docker Images
+        run: |
+          docker load -i api-gateway-image/api-gateway-image.tar
+          docker load -i user-service-image/user-service-image.tar
+          docker load -i transaction-service-image/transaction-service-image.tar
+          docker load -i ai-analytics-image/ai-analytics-image.tar
+
+      - name: Run Integration Tests
+        run: |
+          # Start services with test configuration
+          docker-compose -f docker-compose.test.yml up -d
+          
+          # Wait for services to be ready
+          sleep 30
+          
+          # Run integration tests
+          npm run test:integration
+          
+          # Cleanup
+          docker-compose -f docker-compose.test.yml down
+
+  # Performance Tests
+  performance-tests:
+    runs-on: ubuntu-latest
+    needs: [integration-tests]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging'
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup K6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install k6
+
+      - name: Run Load Tests
+        run: k6 run tests/performance/load-test.js
+
+      - name: Run Stress Tests
+        run: k6 run tests/performance/stress-test.js
+
+  # Deploy to Staging
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: [integration-tests, container-security]
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    environment: staging
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Download and Push Images to ECR
+        run: |
+          # Download all images
+          for service in api-gateway user-service transaction-service ai-analytics; do
+            aws s3 cp s3://${{ secrets.ARTIFACTS_BUCKET }}/${{ github.sha }}/${service}-image.tar .
+            docker load -i ${service}-image.tar
+            
+            # Tag and push to ECR
+            docker tag ${{ env.APP_NAME }}-${service}:${{ github.sha }} \
+              ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:${{ github.sha }}
+            docker tag ${{ env.APP_NAME }}-${service}:${{ github.sha }} \
+              ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:staging-latest
+            
+            docker push ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:${{ github.sha }}
+            docker push ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:staging-latest
+          done
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name fintracker-staging-cluster --region ${{ env.AWS_REGION }}
+
+      - name: Deploy to Staging
+        run: |
+          # Update image tags in Kubernetes manifests
+          sed -i "s/IMAGE_TAG/${{ github.sha }}/g" infrastructure/kubernetes/staging/*.yaml
+          
+          # Apply Kubernetes manifests
+          kubectl apply -f infrastructure/kubernetes/staging/
+          
+          # Wait for deployment to complete
+          kubectl rollout status deployment/api-gateway -n fintracker-staging
+          kubectl rollout status deployment/user-service -n fintracker-staging
+          kubectl rollout status deployment/transaction-service -n fintracker-staging
+          kubectl rollout status deployment/ai-analytics -n fintracker-staging
+
+      - name: Run Smoke Tests
+        run: |
+          # Wait for services to be ready
+          sleep 60
+          
+          # Run smoke tests against staging
+          npm run test:smoke -- --env staging
+
+  # Deploy to Production
+  deploy-production:
+    runs-on: ubuntu-latest
+    needs: [deploy-staging, performance-tests]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_PROD }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Push Images to Production ECR
+        run: |
+          for service in api-gateway user-service transaction-service ai-analytics; do
+            # Pull staging image
+            docker pull ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:${{ github.sha }}
+            
+            # Tag for production
+            docker tag ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:${{ github.sha }} \
+              ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:prod-latest
+            
+            # Push to production registry
+            docker push ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}-${service}:prod-latest
+          done
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER_NAME }} --region ${{ env.AWS_REGION }}
+
+      - name: Blue-Green Deployment
+        run: |
+          # Update image tags in production manifests
+          sed -i "s/IMAGE_TAG/${{ github.sha }}/g" infrastructure/kubernetes/production/*.yaml
+          
+          # Deploy to green environment
+          kubectl apply -f infrastructure/kubernetes/production/
+          
+          # Wait for green deployment to be ready
+          kubectl rollout status deployment/api-gateway -n fintracker --timeout=600s
+          kubectl rollout status deployment/user-service -n fintracker --timeout=600s
+          kubectl rollout status deployment/transaction-service -n fintracker --timeout=600s
+          kubectl rollout status deployment/ai-analytics -n fintracker --timeout=600s
+
+      - name: Run Production Smoke Tests
+        run: |
+          # Run smoke tests against production
+          npm run test:smoke -- --env production
+
+      - name: Switch Traffic to Green
+        run: |
+          # Update service selectors to point to new deployment
+          kubectl patch service api-gateway -n fintracker -p '{"spec":{"selector":{"version":"${{ github.sha }}"}}}'
+
+  # Notifications
+  notify:
+    runs-on: ubuntu-latest
+    needs: [deploy-production]
+    if: always()
+    steps:
+      - name: Notify Slack on Success
+        if: success()
+        uses: rtCamp/action-slack-notify@v2
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+          SLACK_MESSAGE: '🚀 Deployment to production completed successfully!'
+          SLACK_COLOR: good
+
+      - name: Notify Slack on Failure
+        if: failure()
+        uses: rtCamp/action-slack-notify@v2
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+          SLACK_MESSAGE: '❌ Deployment failed! Check the logs.'
+          SLACK_COLOR: danger
+
+      - name: Create GitHub Release
+        if: success() && github.ref == 'refs/heads/main'
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ github.run_number }}
+          release_name: Release v${{ github.run_number }}
+          body: |
+            ## Changes in this Release
+            - Automated release from commit ${{ github.sha }}
+            - See commit history for detailed changes
+            
+            ## Deployment Information
+            - Deployed to production at $(date)
+            - Build number: ${{ github.run_number }}
+            - Commit: ${{ github.sha }}
+          draft: false
+          prerelease: false

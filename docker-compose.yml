@@ -1,0 +1,304 @@
+# Docker Compose for local development
+# This orchestrates all microservices for the FinTracker application
+
+version: '3.8'
+
+services:
+  # Database Services
+  postgres:
+    image: postgres:15
+    container_name: fintracker-postgres
+    environment:
+      POSTGRES_DB: fintracker
+      POSTGRES_USER: fintracker_user
+      POSTGRES_PASSWORD: fintracker_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/sql:/docker-entrypoint-initdb.d/
+    networks:
+      - fintracker-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: fintracker-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - fintracker-network
+
+  elasticsearch:
+    image: elasticsearch:8.11.0
+    container_name: fintracker-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      - fintracker-network
+
+  # Message Queue
+  rabbitmq:
+    image: rabbitmq:3.12-management
+    container_name: fintracker-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: fintracker
+      RABBITMQ_DEFAULT_PASS: fintracker_queue
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - fintracker-network
+
+  # API Gateway
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+      dockerfile: Dockerfile
+    container_name: fintracker-api-gateway
+    environment:
+      - NODE_ENV=development
+      - PORT=3001
+      - JWT_SECRET=your-super-secret-jwt-key
+      - USER_SERVICE_URL=http://user-service:3002
+      - TRANSACTION_SERVICE_URL=http://transaction-service:3003
+      - NOTIFICATION_SERVICE_URL=http://notification-service:3004
+      - AI_ANALYTICS_SERVICE_URL=http://ai-analytics:8002
+      - FILE_PROCESSOR_SERVICE_URL=http://file-processor:8003
+      - REDIS_URL=redis://redis:6379
+    ports:
+      - "3001:3001"
+    depends_on:
+      - redis
+      - postgres
+    networks:
+      - fintracker-network
+
+  # User Service
+  user-service:
+    build:
+      context: ./services/user-service
+      dockerfile: Dockerfile
+    container_name: fintracker-user-service
+    environment:
+      - NODE_ENV=development
+      - PORT=3002
+      - DATABASE_URL=postgresql://fintracker_user:fintracker_password@postgres:5432/fintracker
+      - JWT_SECRET=your-super-secret-jwt-key
+      - REDIS_URL=redis://redis:6379
+      - EMAIL_SERVICE_URL=http://notification-service:3004/email
+    ports:
+      - "3002:3002"
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - fintracker-network
+
+  # Transaction Service
+  transaction-service:
+    build:
+      context: ./services/transaction-service
+      dockerfile: Dockerfile
+    container_name: fintracker-transaction-service
+    environment:
+      - NODE_ENV=development
+      - PORT=3003
+      - DATABASE_URL=postgresql://fintracker_user:fintracker_password@postgres:5432/fintracker
+      - REDIS_URL=redis://redis:6379
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      - AI_SERVICE_URL=http://ai-analytics:8002
+      - RABBITMQ_URL=amqp://fintracker:fintracker_queue@rabbitmq:5672
+    ports:
+      - "3003:3003"
+    depends_on:
+      - postgres
+      - redis
+      - elasticsearch
+      - rabbitmq
+    networks:
+      - fintracker-network
+
+  # AI Analytics Service (Python)
+  ai-analytics:
+    build:
+      context: ./services/ai-analytics
+      dockerfile: Dockerfile
+    container_name: fintracker-ai-analytics
+    environment:
+      - PYTHONPATH=/app
+      - DATABASE_URL=postgresql://fintracker_user:fintracker_password@postgres:5432/fintracker
+      - REDIS_URL=redis://redis:6379
+      - MODEL_STORAGE_PATH=/models
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./models:/models
+      - ./data:/app/data
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - fintracker-network
+
+  # Notification Service
+  notification-service:
+    build:
+      context: ./services/notification-service
+      dockerfile: Dockerfile
+    container_name: fintracker-notification-service
+    environment:
+      - NODE_ENV=development
+      - PORT=3004
+      - DATABASE_URL=postgresql://fintracker_user:fintracker_password@postgres:5432/fintracker
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://fintracker:fintracker_queue@rabbitmq:5672
+      - EMAIL_SMTP_HOST=${EMAIL_SMTP_HOST}
+      - EMAIL_SMTP_PORT=${EMAIL_SMTP_PORT}
+      - EMAIL_SMTP_USER=${EMAIL_SMTP_USER}
+      - EMAIL_SMTP_PASS=${EMAIL_SMTP_PASS}
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN}
+      - PUSH_NOTIFICATION_KEY=${PUSH_NOTIFICATION_KEY}
+    ports:
+      - "3004:3004"
+    depends_on:
+      - postgres
+      - redis
+      - rabbitmq
+    networks:
+      - fintracker-network
+
+  # File Processing Service (Python)
+  file-processor:
+    build:
+      context: ./services/file-processor
+      dockerfile: Dockerfile
+    container_name: fintracker-file-processor
+    environment:
+      - PYTHONPATH=/app
+      - DATABASE_URL=postgresql://fintracker_user:fintracker_password@postgres:5432/fintracker
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://fintracker:fintracker_queue@rabbitmq:5672
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_REGION=us-west-2
+      - S3_BUCKET_NAME=fintracker-files
+      - TESSERACT_PATH=/usr/bin/tesseract
+    ports:
+      - "8003:8003"
+    volumes:
+      - ./uploads:/app/uploads
+    depends_on:
+      - postgres
+      - redis
+      - rabbitmq
+    networks:
+      - fintracker-network
+
+  # Frontend Development Server
+  web-app:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile.dev
+    container_name: fintracker-web
+    environment:
+      - VITE_API_BASE_URL=http://localhost:3001/api
+      - VITE_WS_URL=ws://localhost:3004/ws
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./apps/web/src:/app/src
+      - ./apps/web/public:/app/public
+    networks:
+      - fintracker-network
+
+  # Admin Dashboard
+  admin-dashboard:
+    build:
+      context: ./apps/admin
+      dockerfile: Dockerfile.dev
+    container_name: fintracker-admin
+    environment:
+      - VITE_API_BASE_URL=http://localhost:3001/api
+    ports:
+      - "3005:3000"
+    volumes:
+      - ./apps/admin/src:/app/src
+    networks:
+      - fintracker-network
+
+  # Monitoring & Observability
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: fintracker-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+    networks:
+      - fintracker-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: fintracker-grafana
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    ports:
+      - "3006:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana:/etc/grafana/provisioning
+    networks:
+      - fintracker-network
+
+  # Development Tools
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: fintracker-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@fintracker.local
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - fintracker-network
+
+networks:
+  fintracker-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  elasticsearch_data:
+  rabbitmq_data:
+  prometheus_data:
+  grafana_data:
+  pgadmin_data:
+
+# Development commands:
+# docker-compose up -d                    # Start all services
+# docker-compose up -d postgres redis    # Start only databases
+# docker-compose logs -f api-gateway     # Follow logs for API gateway
+# docker-compose exec postgres psql -U fintracker_user -d fintracker  # Connect to DB
+# docker-compose down -v                 # Stop and remove volumes

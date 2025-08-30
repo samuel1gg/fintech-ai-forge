@@ -1,0 +1,29 @@
+# Kubernetes namespace for the FinTracker application
+# This separates our application resources from others in the cluster
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fintracker
+  labels:
+    app: fintracker
+    environment: production
+    version: "1.0"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fintracker-staging
+  labels:
+    app: fintracker
+    environment: staging
+    version: "1.0"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fintracker-dev
+  labels:
+    app: fintracker
+    environment: development
+    version: "1.0"
